@@ -31,6 +31,7 @@
 #include "esp_netif.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "apps/dhcpserver/dhcpserver.h"
 #include "nvs_flash.h"
 
 #define FS_HZ        CONFIG_EKG_SAMPLE_RATE_HZ
@@ -58,6 +59,7 @@ static EventGroupHandle_t s_wifi_events;
 
 /* ------------------------------------------------------------------ WLAN */
 
+#if !CONFIG_EKG_USE_SOFTAP
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == IP_EVENT) {
@@ -72,6 +74,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         ESP_LOGW(TAG, "Could not start Wi-Fi connection: %s", esp_err_to_name(err));
     }
 }
+#endif
 
 static void wifi_init(void)
 {
@@ -79,11 +82,35 @@ static void wifi_init(void)
     ESP_ERROR_CHECK(s_wifi_events ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
-    ESP_ERROR_CHECK(esp_netif_create_default_wifi_sta() ? ESP_OK : ESP_ERR_NO_MEM);
+#if CONFIG_EKG_USE_SOFTAP
+    esp_netif_t *netif = esp_netif_create_default_wifi_ap();
+#else
+    esp_netif_t *netif = esp_netif_create_default_wifi_sta();
+#endif
+    ESP_ERROR_CHECK(netif ? ESP_OK : ESP_ERR_NO_MEM);
 
     wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init_cfg));
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
+#if CONFIG_EKG_USE_SOFTAP
+    wifi_config_t cfg = {.ap = {
+        .ssid = "ECG-Monitor",
+        .channel = 1,
+        .authmode = WIFI_AUTH_OPEN,
+        .max_connection = ESP_WIFI_MAX_CONN_NUM,
+    }};
+    /* Leave 192.168.4.2 available for the PC running the ingest server. */
+    dhcps_lease_t leases = {.enable = true};
+    IP4_ADDR(&leases.start_ip, 192, 168, 4, 3);
+    IP4_ADDR(&leases.end_ip, 192, 168, 4, 17);
+    ESP_ERROR_CHECK(esp_netif_dhcps_option(netif, ESP_NETIF_OP_SET,
+                                         ESP_NETIF_REQUESTED_IP_ADDRESS, &leases, sizeof(leases)));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &cfg));
+    ESP_ERROR_CHECK(esp_wifi_start());
+    ESP_LOGI(TAG, "Join ECG-Monitor and set the PC Wi-Fi IPv4 address to 192.168.4.2/24");
+    xEventGroupSetBits(s_wifi_events, WIFI_HAS_IP);
+#else
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_START, wifi_event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, wifi_event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event_handler, NULL));
@@ -94,6 +121,7 @@ static void wifi_init(void)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
     ESP_ERROR_CHECK(esp_wifi_start());
+#endif
 }
 
 /* ------------------------------------------------------------------ Signalquelle */
@@ -224,6 +252,7 @@ static void publisher_task(void *arg)
     ESP_ERROR_CHECK(client ? ESP_OK : ESP_FAIL);
     ESP_ERROR_CHECK(esp_http_client_set_header(client, "Content-Type", "application/json"));
 
+    bool ingest_online = false;
     while (true) {
         xEventGroupWaitBits(s_wifi_events, WIFI_HAS_IP, pdFALSE, pdTRUE, portMAX_DELAY);
         xQueueReceive(s_packet_queue, &packet, portMAX_DELAY);
@@ -240,6 +269,7 @@ static void publisher_task(void *arg)
         esp_err_t err = esp_http_client_perform(client);
         int status = err == ESP_OK ? esp_http_client_get_status_code(client) : 0;
         if (err != ESP_OK || status != 202) {
+            ingest_online = false;
             ESP_LOGW(TAG, "Ingest POST failed: %s, HTTP status %d", esp_err_to_name(err), status);
             esp_err_t close_err = esp_http_client_close(client);
             if (close_err != ESP_OK) {
@@ -247,6 +277,9 @@ static void publisher_task(void *arg)
             }
             /* Don't replay a packet that the PC may have already accepted. */
             vTaskDelay(pdMS_TO_TICKS(1000));
+        } else if (!ingest_online) {
+            ESP_LOGI(TAG, "PC accepted %s packet (HTTP 202)", SIGNAL_SOURCE);
+            ingest_online = true;
         }
     }
 }
@@ -262,12 +295,17 @@ void app_main(void)
         ESP_LOGE(TAG, "Invalid device ID; see EKG Monitor in menuconfig");
         return;
     }
-    if (!CONFIG_EKG_WIFI_SSID[0] || sizeof(CONFIG_EKG_WIFI_SSID) - 1 > sizeof(((wifi_config_t *)0)->sta.ssid) ||
-        sizeof(CONFIG_EKG_WIFI_PASSWORD) - 1 > sizeof(((wifi_config_t *)0)->sta.password) ||
-        strncmp(CONFIG_EKG_SERVER_URL, "http://", 7) != 0 || !CONFIG_EKG_SERVER_URL[7]) {
-        ESP_LOGE(TAG, "Configure the Wi-Fi network and HTTP ingest URL in EKG Monitor in menuconfig");
+    if (strncmp(CONFIG_EKG_SERVER_URL, "http://", 7) != 0 || !CONFIG_EKG_SERVER_URL[7]) {
+        ESP_LOGE(TAG, "Configure the HTTP ingest URL in EKG Monitor in menuconfig");
         return;
     }
+#if !CONFIG_EKG_USE_SOFTAP
+    if (!CONFIG_EKG_WIFI_SSID[0] || sizeof(CONFIG_EKG_WIFI_SSID) - 1 > sizeof(((wifi_config_t *)0)->sta.ssid) ||
+        sizeof(CONFIG_EKG_WIFI_PASSWORD) - 1 > sizeof(((wifi_config_t *)0)->sta.password)) {
+        ESP_LOGE(TAG, "Configure the Wi-Fi network in EKG Monitor in menuconfig");
+        return;
+    }
+#endif
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());

@@ -1,15 +1,25 @@
 menu "EKG Monitor"
 
+    config EKG_USE_SOFTAP
+        bool "ESP32-WLAN verwenden (ECG-Monitor)"
+        default y
+        help
+            Startet einen offenen 2,4-GHz-Hotspot fuer Labortests.
+            Der PC verbindet sich damit und verwendet 192.168.4.2/24.
+
     config EKG_WIFI_SSID
         string "WLAN SSID (2,4 GHz)"
+        depends on !EKG_USE_SOFTAP
         default ""
 
     config EKG_WIFI_PASSWORD
         string "WLAN Passwort"
+        depends on !EKG_USE_SOFTAP
         default ""
 
     config EKG_SERVER_URL
         string "HTTP Ingest-URL des PC-Servers"
+        default "http://192.168.4.2:8000/api/v1/ingest" if EKG_USE_SOFTAP
         default ""
         help
             LAN-Adresse des Rechners mit dem PC-Server, z. B.
@@ -33,7 +43,7 @@ menu "EKG Monitor"
 
     config EKG_USE_TEST_SIGNAL
         bool "Eingebautes Testsignal statt ADC verwenden"
-        default y
+        default n
         help
             Erzeugt ein einfaches synthetisches EKG auf dem ESP32 selbst.
             Praktisch, solange noch keine Elektroden angeschlossen sind.

@@ -2,16 +2,15 @@
  * EKG-Monitor (ESP-IDF v6.1, Target esp32)
  *
  * Tastet das EKG-Signal mit fester Rate ab, bündelt die Werte zu Paketen und
- * streamt sie als JSON (Protokoll v1) an lokale WebSocket-Clients.
+ * sendet sie als JSON (Protokoll v1) per HTTP an den PC-Server.
  *
- *   esp_timer ──latest packet──▶ publisher task ──one work item──▶ HTTP task
+ *   esp_timer ──latest packet──▶ publisher task ──HTTP POST──▶ PC server
  *
  * Einstellungen (Pins, Testsignal): idf.py menuconfig → "EKG Monitor"
  *
  * Verkabelung AD8232 (Standard):
  *   OUTPUT → GPIO 34   LO+ → GPIO 32   LO- → GPIO 33   3V3 → 3V3   GND → GND
  *
- * Offener Access Point: nur für Testsignale und Laboraufbauten ohne Personen.
  */
 #include <inttypes.h>
 #include <math.h>
@@ -20,13 +19,14 @@
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
 #include "driver/gpio.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_event.h"
-#include "esp_http_server.h"
+#include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
@@ -35,9 +35,7 @@
 
 #define FS_HZ        CONFIG_EKG_SAMPLE_RATE_HZ
 #define N_PER_PACKET CONFIG_EKG_SAMPLES_PER_PACKET
-#define AP_SSID      "ECG-Monitor"
-#define AP_CLIENTS   3
-#define HTTP_CLIENTS (2 * AP_CLIENTS) /* live WebSockets plus HTTP requests */
+#define WIFI_HAS_IP BIT0
 #define DEVICE_ID_MAX 64
 #define SIGNAL_SOURCE (CONFIG_EKG_USE_TEST_SIGNAL ? "synthetic" : "device")
 
@@ -56,34 +54,46 @@ typedef struct {
 } ecg_packet_t;
 
 static QueueHandle_t s_packet_queue;
-static httpd_handle_t s_http;
+static EventGroupHandle_t s_wifi_events;
 
 /* ------------------------------------------------------------------ WLAN */
 
+static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    if (base == IP_EVENT) {
+        xEventGroupSetBits(s_wifi_events, WIFI_HAS_IP);
+        ESP_LOGI(TAG, "Wi-Fi connected; PC publishing enabled");
+        return;
+    }
+
+    xEventGroupClearBits(s_wifi_events, WIFI_HAS_IP);
+    esp_err_t err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Could not start Wi-Fi connection: %s", esp_err_to_name(err));
+    }
+}
+
 static void wifi_init(void)
 {
+    s_wifi_events = xEventGroupCreate();
+    ESP_ERROR_CHECK(s_wifi_events ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
-    esp_netif_t *ap = esp_netif_create_default_wifi_ap();
-    ESP_ERROR_CHECK(ap ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(esp_netif_create_default_wifi_sta() ? ESP_OK : ESP_ERR_NO_MEM);
 
     wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init_cfg));
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
-    wifi_config_t cfg = {.ap = {
-        .ssid = AP_SSID,
-        .ssid_len = sizeof(AP_SSID) - 1,
-        .channel = 1,
-        .authmode = WIFI_AUTH_OPEN,
-        .max_connection = AP_CLIENTS,
-    }};
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &cfg));
-    ESP_ERROR_CHECK(esp_wifi_start());
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_START, wifi_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, wifi_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event_handler, NULL));
 
-    esp_netif_ip_info_t ip;
-    ESP_ERROR_CHECK(esp_netif_get_ip_info(ap, &ip));
-    ESP_LOGI(TAG, "Open Wi-Fi: %s, viewer: http://" IPSTR "/", AP_SSID, IP2STR(&ip.ip));
+    wifi_config_t cfg = {0};
+    memcpy(cfg.sta.ssid, CONFIG_EKG_WIFI_SSID, strlen(CONFIG_EKG_WIFI_SSID));
+    memcpy(cfg.sta.password, CONFIG_EKG_WIFI_PASSWORD, strlen(CONFIG_EKG_WIFI_PASSWORD));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
+    ESP_ERROR_CHECK(esp_wifi_start());
 }
 
 /* ------------------------------------------------------------------ Signalquelle */
@@ -179,68 +189,7 @@ static void sample_timer_cb(void *arg)
     }
 }
 
-/* ------------------------------------------------------------------ HTTP / WebSocket */
-
-extern const char viewer_html_start[] asm("_binary_viewer_html_start");
-
-/* Owned by the HTTP task (including queued broadcast work). */
-static ecg_packet_t s_latest;
-static uint32_t s_packets;
-static char s_unmatched_filter;
-
-static esp_err_t viewer_get(httpd_req_t *req)
-{
-    httpd_resp_set_type(req, "text/html; charset=utf-8");
-    return httpd_resp_sendstr(req, viewer_html_start);
-}
-
-static esp_err_t devices_get(httpd_req_t *req)
-{
-    char json[384];
-    uint32_t lost = s_packets ? s_latest.seq + 1 - s_packets : 0;
-    snprintf(json, sizeof(json),
-        "[{\"device_id\":\"%s\",\"source\":\"%s\",\"fs\":%d,\"packets\":%" PRIu32
-        ",\"samples\":%" PRIu64 ",\"lost_packets\":%" PRIu32 ",\"last_seq\":%" PRIu32
-        ",\"lead_off\":%s,\"online\":%s}]",
-        CONFIG_EKG_DEVICE_ID, SIGNAL_SOURCE, FS_HZ, s_packets, (uint64_t)s_packets * N_PER_PACKET,
-        lost, s_latest.seq, s_latest.lead_off ? "true" : "false",
-        s_packets && esp_timer_get_time() - s_latest.t0_us < 5000000 ? "true" : "false");
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    return httpd_resp_sendstr(req, json);
-}
-
-static void free_filter(void *ctx)
-{
-    /* Static session marker, not heap-allocated. */
-    (void)ctx;
-}
-
-static esp_err_t live_subscribe(httpd_req_t *req)
-{
-    char query[128];
-    char device[DEVICE_ID_MAX + 1];
-    size_t query_len = httpd_req_get_url_query_len(req);
-    if (query_len != 0) {
-        esp_err_t err = httpd_req_get_url_query_str(req, query, sizeof(query));
-        if (err == ESP_OK) {
-            err = httpd_query_key_value(query, "device_id", device, sizeof(device));
-        }
-        if (err != ESP_ERR_NOT_FOUND &&
-            (err != ESP_OK || (*device && strcmp(device, CONFIG_EKG_DEVICE_ID) != 0))) {
-            req->sess_ctx = &s_unmatched_filter;
-            req->free_ctx = free_filter;
-        }
-    }
-    return ESP_OK;
-}
-
-static esp_err_t live_get(httpd_req_t *req)
-{
-    /* This endpoint is send-only. ESP-IDF handles WebSocket control frames. */
-    (void)req;
-    return ESP_FAIL;
-}
+/* ------------------------------------------------------------------ HTTP publishing */
 
 static int build_json(const ecg_packet_t *p, char *buf, size_t size)
 {
@@ -260,75 +209,45 @@ static int build_json(const ecg_packet_t *p, char *buf, size_t size)
     return len + 2;
 }
 
-typedef struct {
-    ecg_packet_t packet;
-    TaskHandle_t publisher;
-} broadcast_t;
-
-static void broadcast(void *arg)
-{
-    broadcast_t *job = arg;
-    s_latest = job->packet;
-    s_packets++;
-
-    size_t count = HTTP_CLIENTS;
-    int fds[HTTP_CLIENTS];
-    bool encoded = false;
-    static char json[256 + N_PER_PACKET * 5];
-    httpd_ws_frame_t frame = {.type = HTTPD_WS_TYPE_TEXT, .payload = (uint8_t *)json};
-    if (httpd_get_client_list(s_http, &count, fds) == ESP_OK) {
-        for (size_t i = 0; i < count; i++) {
-            int fd = fds[i];
-            if (httpd_ws_get_fd_info(s_http, fd) != HTTPD_WS_CLIENT_WEBSOCKET ||
-                httpd_sess_get_ctx(s_http, fd) == &s_unmatched_filter) continue;
-            if (!encoded) {
-                int len = build_json(&s_latest, json, sizeof(json));
-                if (len < 0) {
-                    ESP_LOGE(TAG, "ECG packet exceeds JSON buffer");
-                    break;
-                }
-                frame.len = len;
-                encoded = true;
-            }
-            if (httpd_ws_send_frame_async(s_http, fd, &frame) != ESP_OK) {
-                httpd_sess_trigger_close(s_http, fd);
-            }
-        }
-    }
-    xTaskNotifyGive(job->publisher);
-}
-
 static void publisher_task(void *arg)
 {
-    broadcast_t job = {.publisher = xTaskGetCurrentTaskHandle()};
-    while (true) {
-        xQueueReceive(s_packet_queue, &job.packet, portMAX_DELAY);
-        if (httpd_queue_work(s_http, broadcast, &job) == ESP_OK) {
-            /* The HTTP task borrows job until broadcast returns ownership. */
-            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        } else {
-            vTaskDelay(1);
-        }
-    }
-}
-
-static void server_init(void)
-{
-    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.max_open_sockets = HTTP_CLIENTS;
-    cfg.lru_purge_enable = true;
-    cfg.recv_wait_timeout = 1;
-    cfg.send_wait_timeout = 1;
-    ESP_ERROR_CHECK(httpd_start(&s_http, &cfg));
-
-    static const httpd_uri_t routes[] = {
-        {.uri = "/", .method = HTTP_GET, .handler = viewer_get},
-        {.uri = "/api/v1/devices", .method = HTTP_GET, .handler = devices_get},
-        {.uri = "/ws/live", .method = HTTP_GET, .handler = live_get, .is_websocket = true,
-         .ws_post_handshake_cb = live_subscribe},
+    static char json[256 + N_PER_PACKET * 5];
+    ecg_packet_t packet;
+    const esp_http_client_config_t config = {
+        .url = CONFIG_EKG_SERVER_URL,
+        .method = HTTP_METHOD_POST,
+        .timeout_ms = 1000,
+        .disable_auto_redirect = true,
+        .keep_alive_enable = true,
     };
-    for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
-        ESP_ERROR_CHECK(httpd_register_uri_handler(s_http, &routes[i]));
+    esp_http_client_handle_t client = esp_http_client_init(&config);
+    ESP_ERROR_CHECK(client ? ESP_OK : ESP_FAIL);
+    ESP_ERROR_CHECK(esp_http_client_set_header(client, "Content-Type", "application/json"));
+
+    while (true) {
+        xEventGroupWaitBits(s_wifi_events, WIFI_HAS_IP, pdFALSE, pdTRUE, portMAX_DELAY);
+        xQueueReceive(s_packet_queue, &packet, portMAX_DELAY);
+        if (!(xEventGroupGetBits(s_wifi_events) & WIFI_HAS_IP)) {
+            continue;
+        }
+
+        int len = build_json(&packet, json, sizeof(json));
+        if (len < 0) {
+            ESP_LOGE(TAG, "ECG packet exceeds JSON buffer");
+            continue;
+        }
+        ESP_ERROR_CHECK(esp_http_client_set_post_field(client, json, len));
+        esp_err_t err = esp_http_client_perform(client);
+        int status = err == ESP_OK ? esp_http_client_get_status_code(client) : 0;
+        if (err != ESP_OK || status != 202) {
+            ESP_LOGW(TAG, "Ingest POST failed: %s, HTTP status %d", esp_err_to_name(err), status);
+            esp_err_t close_err = esp_http_client_close(client);
+            if (close_err != ESP_OK) {
+                ESP_LOGW(TAG, "Could not close ingest connection: %s", esp_err_to_name(close_err));
+            }
+            /* Don't replay a packet that the PC may have already accepted. */
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
     }
 }
 
@@ -343,6 +262,12 @@ void app_main(void)
         ESP_LOGE(TAG, "Invalid device ID; see EKG Monitor in menuconfig");
         return;
     }
+    if (!CONFIG_EKG_WIFI_SSID[0] || sizeof(CONFIG_EKG_WIFI_SSID) - 1 > sizeof(((wifi_config_t *)0)->sta.ssid) ||
+        sizeof(CONFIG_EKG_WIFI_PASSWORD) - 1 > sizeof(((wifi_config_t *)0)->sta.password) ||
+        strncmp(CONFIG_EKG_SERVER_URL, "http://", 7) != 0 || !CONFIG_EKG_SERVER_URL[7]) {
+        ESP_LOGE(TAG, "Configure the Wi-Fi network and HTTP ingest URL in EKG Monitor in menuconfig");
+        return;
+    }
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
@@ -354,9 +279,7 @@ void app_main(void)
     ESP_ERROR_CHECK(s_packet_queue ? ESP_OK : ESP_ERR_NO_MEM);
     signal_init();
     wifi_init();
-    server_init();
-
-    ESP_ERROR_CHECK(xTaskCreate(publisher_task, "ekg_publish", 3072, NULL, 5, NULL) == pdPASS
+    ESP_ERROR_CHECK(xTaskCreate(publisher_task, "ekg_publish", 4096, NULL, 5, NULL) == pdPASS
                     ? ESP_OK : ESP_ERR_NO_MEM);
 
     const esp_timer_create_args_t timer_args = {.callback = sample_timer_cb, .name = "ekg_sample"};

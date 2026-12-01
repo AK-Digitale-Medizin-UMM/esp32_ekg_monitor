@@ -1,10 +1,19 @@
 menu "EKG Monitor"
 
-    config EKG_ONBOARD_SERVER
-        bool
-        default y
-        select HTTPD_WS_SUPPORT
-        select HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT
+    config EKG_WIFI_SSID
+        string "WLAN SSID (2,4 GHz)"
+        default ""
+
+    config EKG_WIFI_PASSWORD
+        string "WLAN Passwort"
+        default ""
+
+    config EKG_SERVER_URL
+        string "HTTP Ingest-URL des PC-Servers"
+        default ""
+        help
+            LAN-Adresse des Rechners mit dem PC-Server, z. B.
+            http://192.168.1.10:8000/api/v1/ingest.
 
     config EKG_DEVICE_ID
         string "Geräte-ID"

@@ -1,38 +1,29 @@
 # ESP32 ECG Monitor
 
-The classic ESP32 hosts its own Wi-Fi, live single-lead viewer, and API.
-No router, internet, or laptop server is required.
+The classic ESP32 samples a single ECG lead and sends protocol-v1 JSON packets
+to the [PC server](pc-server/README.md), which hosts the API, live viewer, and
+recording workflow. The former onboard viewer is retained in `main/viewer.html`
+as a backup and is not included in the firmware build.
 
 ## Run on the board
 
-1. From the repository root with ESP-IDF v6.1 loaded, run `idf.py menuconfig`.
-   Under **EKG Monitor**, enable **Eingebautes Testsignal statt ADC verwenden**.
-   It is on for new configurations; existing local configurations may still have it off.
-2. Run `idf.py build flash monitor` (add `-p PORT` before `build` if needed).
-3. Join **ECG-Monitor** on a laptop or phone. The hotspot is open, has no
-   internet, and accepts up to three Wi-Fi devices at a time. Stay connected if your
-   client warns about no internet. Set IPv4 to automatic (DHCP) if you
-   previously configured a static address for this hotspot.
-4. Open **http://192.168.4.1/**. Expect a live trace labeled **Test signal**
-   at the configured sample rate (250 Hz by default). To check reconnection,
-   disconnect from the hotspot and rejoin; the viewer should resume.
-   To check multiple clients, join from a second device and open the same URL
-   while the first device is still streaming.
+1. Follow the [PC server setup](pc-server/README.md) and start it on port 8000.
+   The ESP32 must be able to reach that port over the local network.
+2. From the firmware root with ESP-IDF v6.1 loaded, run `idf.py menuconfig`.
+   Under **EKG Monitor**, set the 2.4 GHz Wi-Fi SSID and password and enter
+   `http://<PC-LAN-IP>:8000/api/v1/ingest`. Use the PC's LAN IP, not `localhost`.
+   Enable **Eingebautes Testsignal statt ADC verwenden** for the first check.
+3. Run `idf.py build flash monitor` (add `-p PORT` before `build` if needed).
+4. Open **http://localhost:8000/** on the PC and select `esp32-01` (or the
+   configured device ID). The built-in test signal arrives under the ESP32's
+   device ID; there is no need to start the PC's synthetic source.
+5. Restart the PC server and verify the live trace resumes.
 
-Use this open network only with synthetic or bench signals, not a person's
-ECG. For bench ADC input, disable the test signal in menuconfig. Default AD8232
+Use this setup only with synthetic or bench signals. For bench ADC input,
+disable the test signal in menuconfig. Default AD8232
 connections: OUTPUT → GPIO34, LO+ → GPIO32, LO− → GPIO33, 3V3 → 3V3, GND → GND.
 This is not a medical device.
 
-## Local API
-
-| Endpoint | Purpose |
-| --- | --- |
-| `GET /` | Embedded live viewer, with no external assets |
-| `GET /api/v1/devices` | Single device and stream counters |
-| `ws://192.168.4.1/ws/live` | One protocol-v1 JSON ECG packet per text frame; optional `?device_id=esp32-01` filter |
-
-The live stream is not recorded or replayed. Under network backpressure the
-firmware keeps the newest waiting packet; clients can detect gaps via `seq`.
-The [optional PC server](pc-server/README.md) remains available for simulated
-ingest, recording, and review. The current firmware does not send samples to it.
+Sampling continues while the PC is unreachable. The firmware keeps only the
+newest waiting packet, so the stream resumes with fresh data and sequence
+numbers reveal gaps.

@@ -1,9 +1,8 @@
 # EKG-Projekt – PC-Server
 
 Alle Befehle unten im Ordner `pc-server/` ausführen (`cd pc-server`).
-Der PC-Server ist optional. Die [aktuelle Firmware](../README.md) hostet ihren
-eigenen Live-Viewer und sendet keine Pakete an den PC-Server. Das folgende
-Schema beschreibt kompatible Sender (z. B. `fake_esp32`) und den PC-Server.
+Die [aktuelle Firmware](../README.md) sendet über das lokale WLAN per
+`POST /api/v1/ingest` an diesen Server. Der Server hostet auch die Weboberfläche.
 
 ## Architektur
 
@@ -87,7 +86,8 @@ uvicorn server.main:app --host 0.0.0.0 --port 8000 --reload
 
 Benötigt **Python ≥ 3.10** (macOS-System-Python 3.9 reicht nicht), z. B. `uv venv --python 3.13 .venv`.
 
-Dann `http://localhost:8000` öffnen → ECG Studio (Ordner `web/`) → „Start synthetic“.
+Dann `http://localhost:8000` öffnen → ECG Studio (Ordner `web/`) → ESP32-Gerät
+auswählen, sobald Pakete ankommen. Ohne ESP32 lässt sich „Start synthetic“ verwenden.
 
 ## Web-Oberfläche (`web/`)
 
